@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+{% load static %}
+
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Match Lineup Explorer</title>
+<link rel="stylesheet" href="{% static 'styles.css' %}" />
+</head>
+<body>
+
+  <div class="content">
+    <header class="page-header">
+      <h1>Match Lineup Explorer</h1>
+      <p>Pick two nations to see how much their clubs overlap.</p>
+    </header>
+
+    <div class="controls">
+      <div class="team-picker">
+        <label for="team1-select">Team 1</label>
+        <select id="team1-select" class="team-select team1">
+          <option value="" selected disabled>Pick Team 1</option>
+        </select>
+      </div>
+      <div class="team-picker">
+        <label for="team2-select">Team 2</label>
+        <select id="team2-select" class="team-select team2">
+          <option value="" selected disabled>Pick Team 2</option>
+        </select>
+      </div>
+    </div>
+
+    <p id="pick-warning">Pick two different nations to compare.</p>
+
+    <section class="pie-section">
+      <div class="pie-card">
+        <h2>Club overlap</h2>
+        <div class="pie-row">
+          <div class="pie-chart" id="club-pie" role="img" aria-label="Proportion of combined players who share a club with 2 or more others"></div>
+          <div class="pie-legend" id="pie-legend"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="summary-section" id="summary-section" style="display:none;">
+      <div class="summary-card">
+        <h2>Club-mates on the pitch (3+ from the same club)</h2>
+        <table class="summary-table">
+          <thead>
+            <tr>
+              <th>Club</th>
+              <th>Players</th>
+              <th>Names</th>
+            </tr>
+          </thead>
+          <tbody id="summary-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="pitch-scroll">
+      <div class="pitch-card">
+        <div class="pitch-inner" id="pitch-inner">
+          <div class="pitch"></div>
+          <div class="pitch-line halfway-line"></div>
+          <div class="outer-border" style="position:absolute;"></div>
+          <div class="center-circle"></div>
+          <div class="center-spot"></div>
+          <div class="box box-left"></div>
+          <div class="box box-right"></div>
+          <div class="pitch-empty-msg left" id="empty-msg-1">pick Team 1!</div>
+          <div class="pitch-empty-msg right" id="empty-msg-2">pick Team 2!</div>
+          <div id="team1-layer"></div>
+          <div id="team2-layer"></div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="app-footer">
+      I told Mark my idea and he got his phone out and showed me exactly what I made but just 1,000,000x better.
+    </footer>
+  </div>
+
+<script>
+/*
+  ============================================================================
+  DATA LAYER
+  ----------------------------------------------------------------------------
+  squadFor() talks to the real Django REST endpoints registered in urls.py:
+    GET /api/player/?nationality=<code>   -> filtered, club-nested players
+    GET /api/club_team/                   -> (not currently used by the UI,
+                                              but available if you want a
+                                              live club list elsewhere)
+
+  Set USE_MOCK_DATA to true to fall back to the deterministic mock generator
+  further down (handy if the backend isn't running yet).
+  ============================================================================
+*/
+
+const USE_MOCK_DATA = false;
+
+// Adjust if Django is served from a different origin/port than this page,
+// e.g. 'http://localhost:8000/api'. If you hit CORS errors in the console,
+// you'll need django-cors-headers configured on the backend, or serve this
+// page from the same Django app (e.g. as a template) instead of as a
+// standalone static file.
+const API_BASE = '/api';
+
+async function squadFor(nationalityCode){
+  if (USE_MOCK_DATA){
+    return mockSquadFor(nationalityCode);
+  }
+
+  const url = API_BASE + '/player/?nationality=' + encodeURIComponent(nationalityCode);
+  const res = await fetch(url);
+  if (!res.ok){
+    throw new Error('Failed to load players for ' + nationalityCode + ' (HTTP ' + res.status + ')');
+  }
+  const data = await res.json();
+
+  // Matches PlayerSerializer's shape: { id, name, position, nationality, club: { id, club_name }, summary }
+  return data.map(p => ({
+    name: p.name,
+    position: p.position,
+    club: p.club ? p.club.club_name : 'Free agent',
+    nationality: p.nationality
+  }));
+}
+
+// Matches player.Nationality choices exactly, in the order defined on the model.
+const NATIONALITIES = [
+  ['ALG','Algeria'],['ARG','Argentina'],['AUS','Australia'],['AUT','Austria'],['BEL','Belgium'],
+  ['BIH','Bosnia and Herzegovina'],['BRA','Brazil'],['CAN','Canada'],['CPV','Cape Verde'],['COL','Colombia'],
+  ['CRO','Croatia'],['CUW','Curaçao'],['CZE','Czechia'],['COD','DR Congo'],['ECU','Ecuador'],
+  ['EGY','Egypt'],['ENG','England'],['FRA','France'],['GER','Germany'],['GHA','Ghana'],
+  ['HAI','Haiti'],['IRN','Iran'],['IRQ','Iraq'],['CIV','Ivory Coast'],['JPN','Japan'],
+  ['JOR','Jordan'],['MEX','Mexico'],['MAR','Morocco'],['NED','Netherlands'],['NZL','New Zealand'],
+  ['NOR','Norway'],['PAN','Panama'],['PAR','Paraguay'],['POR','Portugal'],['QAT','Qatar'],
+  ['KSA','Saudi Arabia'],['SCO','Scotland'],['SEN','Senegal'],['RSA','South Africa'],['KOR','South Korea'],
+  ['ESP','Spain'],['SWE','Sweden'],['SUI','Switzerland'],['TUN','Tunisia'],['TUR','Türkiye'],
+  ['USA','United States'],['URU','Uruguay'],['UZB','Uzbekistan']
+];
+
+// Curated colours for recognisable clubs. Anything not in this list (e.g.
+// clubs you've actually seeded in the database) falls back to a generated
+// colour in clubStyle() below, so real data still looks varied.
+const CLUBS = [
+  { name:'Real Madrid', bg:'#FFFFFF', text:'#000000' },
+  { name:'FC Barcelona', bg:'#A50044', text:'#FFFFFF' },
+  { name:'Manchester City', bg:'#6CABDD', text:'#000000' },
+  { name:'Manchester United', bg:'#DA291C', text:'#FFFFFF' },
+  { name:'Liverpool', bg:'#C8102E', text:'#FFFFFF' },
+  { name:'Chelsea', bg:'#034694', text:'#FFFFFF' },
+  { name:'Arsenal', bg:'#EF0107', text:'#FFFFFF' },
+  { name:'Bayern Munich', bg:'#DC052D', text:'#FFFFFF' },
+  { name:'Borussia Dortmund', bg:'#FFD900', text:'#000000' },
+  { name:'Paris Saint-Germain', bg:'#004170', text:'#FFFFFF' },
+  { name:'Juventus', bg:'#000000', text:'#FFFFFF' },
+  { name:'Inter Milan', bg:'#0068A8', text:'#FFFFFF' },
+  { name:'AC Milan', bg:'#FB090B', text:'#FFFFFF' },
+  { name:'Napoli', bg:'#12A0D7', text:'#000000' },
+  { name:'Atletico Madrid', bg:'#CB3524', text:'#FFFFFF' },
+  { name:'Al Nassr', bg:'#FFE000', text:'#000000' },
+  { name:'Al Hilal', bg:'#1B5AAB', text:'#FFFFFF' },
+  { name:'Boca Juniors', bg:'#0A2F6E', text:'#FFFFFF' },
+  { name:'River Plate', bg:'#E5001F', text:'#FFFFFF' },
+  { name:'Flamengo', bg:'#C1121C', text:'#FFFFFF' }
+];
+
+const FIRST_NAMES = ['Alex','Jordan','Sam','Chris','Taylor','Morgan','Leo','Diego','Kai','Mateo',
+  'Noah','Lucas','Ethan','Marco','Dario','Theo','Hugo','Omar','Youssef','Ravi',
+  'Kenji','Tariq','Bruno','Rafael','Nico','Felix','Jonas','Milo','Ivan','Sasha'];
+const LAST_NAMES = ['Rivera','Santos','Novak','Keller','Moreau','Costa','Silva','Haddad','Nakamura','Petrov',
+  'Adeyemi','Okafor','Mensah','Larsen','Bergstrom','Fischer','Rossi','Dubois','Alvarez','Fernandez',
+  'Kowalski','Doyle','Walsh','Kaczmarek','Berg','Sorensen','Yildiz','Demir','Popescu','Ionescu'];
+
+const POSITIONS = [
+  { code:'GK', count:1 },
+  { code:'DF', count:4 },
+  { code:'MF', count:3 },
+  { code:'FW', count:3 }
+];
+
+function hashStr(str){
+  let h = 0;
+  for (let i = 0; i < str.length; i++){
+    h = (h * 31 + str.charCodeAt(i)) >>> 0;
+  }
+  return h;
+}
+
+// Deterministic mock squad generator, only used when USE_MOCK_DATA is true.
+// Guarantees at least 3 players share a "signature" club so the summary
+// table always has something to show.
+function mockSquadFor(nationalityCode){
+  const baseHash = hashStr(nationalityCode);
+  const signatureClub = CLUBS[baseHash % CLUBS.length];
+  const players = [];
+  let overallIndex = 0;
+
+  POSITIONS.forEach(pos => {
+    for (let i = 0; i < pos.count; i++){
+      overallIndex++;
+      const nameHash = hashStr(nationalityCode + pos.code + i);
+      const firstName = FIRST_NAMES[nameHash % FIRST_NAMES.length];
+      const lastName = LAST_NAMES[Math.floor(nameHash / 7) % LAST_NAMES.length];
+      const name = firstName + ' ' + lastName;
+
+      let club;
+      if (overallIndex <= 3){
+        club = signatureClub;
+      } else {
+        const clubHash = hashStr(nationalityCode + pos.code + i + 'club');
+        club = CLUBS[clubHash % CLUBS.length];
+      }
+
+      players.push({
+        name: name,
+        position: pos.code,
+        club: club.name,
+        nationality: nationalityCode
+      });
+    }
+  });
+
+  return players;
+}
+
+// ============================================================================
+// LAYOUT
+// ============================================================================
+
+// Column position (left %) per position code. Team 2 mirrors these (100 - left).
+// Kept 12% apart so neighbouring circles never overlap, including the two
+// forward columns meeting in the middle of the pitch.
+const COLUMN_LEFT = { GK: 8, DF: 20, MF: 32, FW: 44 };
+const POSITION_ORDER = ['GK', 'DF', 'MF', 'FW'];
+
+// Spreads however many players are actually in a row evenly between 12% and
+// 88% down the pitch, rather than assuming a fixed 1-4-3-3 count. Real
+// squads pulled from the database won't always match the mock data's exact
+// shape, so this adapts instead of leaving players stranded off-screen.
+function computeTops(count){
+  if (count <= 0) return [];
+  if (count === 1) return [50];
+  const top = 12, bottom = 88;
+  const step = (bottom - top) / (count - 1);
+  return Array.from({ length: count }, (_, i) => top + step * i);
+}
+
+// How many of each position to show on the pitch itself (1-4-3-3, 11 total).
+// The full squad returned by the API can be much bigger than this -- this
+// just takes the first N found per position, with no attempt to pick a
+// "real" starting XI (e.g. captains, best players, etc).
+const STARTING_COUNTS = { GK: 1, DF: 4, MF: 3, FW: 3 };
+
+function pickStartingEleven(squad){
+  const eleven = [];
+  POSITION_ORDER.forEach(posCode => {
+    const need = STARTING_COUNTS[posCode] || 0;
+    eleven.push(...squad.filter(p => p.position === posCode).slice(0, need));
+  });
+  return eleven;
+}
+
+function clubStyle(clubName){
+  const known = CLUBS.find(c => c.name === clubName);
+  if (known) return known;
+  // Fallback for real clubs not in the curated palette above: a deterministic
+  // colour generated from the club name, so real data still looks varied
+  // instead of falling back to flat grey badges.
+  const hue = hashStr(clubName) % 360;
+  const readsBetterWithDarkText = hue > 40 && hue < 170; // yellow/green range
+  return {
+    name: clubName,
+    bg: 'hsl(' + hue + ', 60%, 55%)',
+    text: readsBetterWithDarkText ? '#3A2E27' : '#FFFFFF'
+  };
+}
+
+function clubInitials(clubName){
+  return clubName
+    .split(' ')
+    .filter(w => w.length > 0 && w.toUpperCase() !== 'FC')
+    .slice(0, 2)
+    .map(w => w[0].toUpperCase())
+    .join('');
+}
+
+// Builds one player node using DOM APIs and textContent only (never innerHTML
+// with dynamic values) to avoid any injection risk now that names/clubs come
+// from a real, editable database rather than generated mock data.
+function buildPlayerNode(player, teamNum){
+  const node = document.createElement('div');
+  node.className = 'player-node';
+
+  const circle = document.createElement('div');
+  circle.className = 'player-circle' + (teamNum === 2 ? ' team2' : '');
+
+  const nameEl = document.createElement('div');
+  nameEl.className = 'player-name';
+  nameEl.textContent = player.name;
+  circle.appendChild(nameEl);
+
+  const style = clubStyle(player.club);
+  const badge = document.createElement('div');
+  badge.className = 'club-badge';
+  badge.style.background = style.bg;
+  badge.style.color = style.text;
+  badge.textContent = clubInitials(player.club);
+  badge.title = player.club;
+  circle.appendChild(badge);
+
+  const posTag = document.createElement('div');
+  posTag.className = 'position-tag';
+  posTag.textContent = player.position;
+
+  node.appendChild(circle);
+  node.appendChild(posTag);
+  return node;
+}
+
+// Per-team generation counter. If two renderTeam() calls for the same team
+// overlap (e.g. the user changes both dropdowns in quick succession before
+// the first fetch resolves), only the most recently started one is allowed
+// to actually touch the DOM -- otherwise a slower request finishing after a
+// faster one can double up the rendered players.
+const renderGeneration = { 1: 0, 2: 0 };
+
+async function renderTeam(teamNum, nationalityCode){
+  const myGeneration = ++renderGeneration[teamNum];
+  const layer = document.getElementById('team' + teamNum + '-layer');
+  const emptyMsg = document.getElementById('empty-msg-' + teamNum);
+
+  if (!nationalityCode){
+    layer.innerHTML = '';
+    emptyMsg.textContent = teamNum === 1 ? 'pick Team 1!' : 'pick Team 2!';
+    emptyMsg.style.display = 'block';
+    return [];
+  }
+
+  let squad;
+  try {
+    squad = await squadFor(nationalityCode);
+  } catch (err){
+    if (myGeneration !== renderGeneration[teamNum]) return [];
+    console.error(err);
+    layer.innerHTML = '';
+    emptyMsg.textContent = 'could not load this squad — check the API is running';
+    emptyMsg.style.display = 'block';
+    return [];
+  }
+
+  // A newer request for this team has since started -- discard this result
+  // rather than let it clear or repopulate the layer out of order.
+  if (myGeneration !== renderGeneration[teamNum]) return squad;
+
+  layer.innerHTML = '';
+
+  if (squad.length === 0){
+    emptyMsg.textContent = 'no players found for this nation yet';
+    emptyMsg.style.display = 'block';
+    return [];
+  }
+
+  emptyMsg.style.display = 'none';
+
+  // Only the starting eleven get drawn on the pitch; the full squad (all of
+  // it) still flows back to updateSummaryTable() so the club-mates stat
+  // keeps considering everyone, not just the 11 shown here.
+  const startingEleven = pickStartingEleven(squad);
+
+  POSITION_ORDER.forEach(posCode => {
+    const playersInRow = startingEleven.filter(p => p.position === posCode);
+    if (playersInRow.length === 0) return;
+
+    const leftBase = COLUMN_LEFT[posCode];
+    const leftPct = teamNum === 1 ? leftBase : (100 - leftBase);
+    const tops = computeTops(playersInRow.length);
+
+    playersInRow.forEach((p, i) => {
+      const node = buildPlayerNode(p, teamNum);
+      node.style.left = leftPct + '%';
+      node.style.top = tops[i] + '%';
+      layer.appendChild(node);
+    });
+  });
+
+  return squad;
+}
+
+function updateSummaryTable(squad1, squad2){
+  const section = document.getElementById('summary-section');
+  const tbody = document.getElementById('summary-tbody');
+  tbody.innerHTML = '';
+
+  // Tag each player with which team they came from so the chip can be
+  // coloured to match that team's select button further down.
+  const combined = squad1.map(p => ({ name: p.name, club: p.club, team: 1 }))
+    .concat(squad2.map(p => ({ name: p.name, club: p.club, team: 2 })));
+
+  const byClub = new Map();
+  combined.forEach(p => {
+    if (!byClub.has(p.club)) byClub.set(p.club, []);
+    byClub.get(p.club).push({ name: p.name, team: p.team });
+  });
+
+  const qualifying = [...byClub.entries()]
+    .filter(([, players]) => players.length > 2)
+    .sort((a, b) => b[1].length - a[1].length);
+
+  if (qualifying.length === 0){
+    section.style.display = 'none';
+    return;
+  }
+
+  section.style.display = 'block';
+  qualifying.forEach(([clubName, players]) => {
+    const tr = document.createElement('tr');
+
+    const clubTd = document.createElement('td');
+    clubTd.textContent = clubName;
+
+    const countTd = document.createElement('td');
+    countTd.textContent = String(players.length);
+
+    const namesTd = document.createElement('td');
+    players.forEach(pl => {
+      const chip = document.createElement('span');
+      chip.className = 'club-chip team' + pl.team;
+      chip.textContent = pl.name;
+      namesTd.appendChild(chip);
+    });
+
+    tr.appendChild(clubTd);
+    tr.appendChild(countTd);
+    tr.appendChild(namesTd);
+    tbody.appendChild(tr);
+  });
+}
+
+// ============================================================================
+// PIE CHART (pure CSS conic-gradient, no charting library)
+// ----------------------------------------------------------------------------
+// Every player across both squads is one equal "degree slice" of the circle
+// (360 / total-players degrees each). Clubs with 3+ shared players get a
+// wedge sized to their share; everyone else stays grey. With no teams
+// picked yet (total 0), the pie is just solid grey.
+// ============================================================================
+
+const PIE_GREY = '#D2D2D7';
+
+function updatePieChart(squad1, squad2){
+  const pie = document.getElementById('club-pie');
+  const legend = document.getElementById('pie-legend');
+  legend.innerHTML = '';
+
+  const combined = squad1.concat(squad2);
+  const total = combined.length;
+
+  if (total === 0){
+    pie.style.background = PIE_GREY;
+    return;
+  }
+
+  const byClub = new Map();
+  combined.forEach(p => {
+    byClub.set(p.club, (byClub.get(p.club) || 0) + 1);
+  });
+
+  // Same >2 threshold as the club-mates table, so the two stay consistent.
+  const qualifying = [...byClub.entries()]
+    .filter(([, count]) => count > 2)
+    .sort((a, b) => b[1] - a[1]);
+
+  if (qualifying.length === 0){
+    pie.style.background = PIE_GREY;
+    const item = document.createElement('div');
+    item.className = 'pie-legend-item';
+    item.textContent = 'No club has 3+ shared players yet (' + total + ' players total)';
+    legend.appendChild(item);
+    return;
+  }
+
+  const stops = [];
+  let cursor = 0;
+
+  qualifying.forEach(([clubName, count]) => {
+    const style = clubStyle(clubName);
+    const degrees = (count / total) * 360;
+    stops.push(style.bg + ' ' + cursor + 'deg ' + (cursor + degrees) + 'deg');
+    cursor += degrees;
+
+    legend.appendChild(buildLegendItem(style.bg, clubName + ' (' + count + ')'));
+  });
+
+  // Whatever's left of the circle -- players not in any qualifying club.
+  stops.push(PIE_GREY + ' ' + cursor + 'deg 360deg');
+  pie.style.background = 'conic-gradient(' + stops.join(', ') + ')';
+
+  const qualifyingTotal = qualifying.reduce((sum, [, count]) => sum + count, 0);
+  legend.appendChild(buildLegendItem(PIE_GREY, 'No club overlap (' + (total - qualifyingTotal) + ')'));
+}
+
+function buildLegendItem(color, label){
+  const item = document.createElement('div');
+  item.className = 'pie-legend-item';
+
+  const swatch = document.createElement('span');
+  swatch.className = 'pie-legend-swatch';
+  swatch.style.background = color;
+  item.appendChild(swatch);
+
+  const text = document.createElement('span');
+  text.textContent = label;
+  item.appendChild(text);
+
+  return item;
+}
+
+// ============================================================================
+// WIRING
+// ============================================================================
+
+const team1Select = document.getElementById('team1-select');
+const team2Select = document.getElementById('team2-select');
+const pickWarning = document.getElementById('pick-warning');
+
+function populateSelect(selectEl){
+  NATIONALITIES.forEach(([code, label]) => {
+    const opt = document.createElement('option');
+    opt.value = code;
+    opt.textContent = label;
+    selectEl.appendChild(opt);
+  });
+}
+populateSelect(team1Select);
+populateSelect(team2Select);
+
+let currentSquad1 = [];
+let currentSquad2 = [];
+
+async function refresh(){
+  const [squad1, squad2] = await Promise.all([
+    renderTeam(1, team1Select.value),
+    renderTeam(2, team2Select.value)
+  ]);
+  currentSquad1 = squad1;
+  currentSquad2 = squad2;
+  updateSummaryTable(currentSquad1, currentSquad2);
+  updatePieChart(currentSquad1, currentSquad2);
+}
+
+function handlePick(changed, other){
+  if (changed.value && changed.value === other.value){
+    pickWarning.style.display = 'block';
+    changed.value = '';
+  } else {
+    pickWarning.style.display = 'none';
+  }
+  refresh();
+}
+
+team1Select.addEventListener('change', () => handlePick(team1Select, team2Select));
+team2Select.addEventListener('change', () => handlePick(team2Select, team1Select));
+
+refresh();
+</script>
+</body>
+</html>
